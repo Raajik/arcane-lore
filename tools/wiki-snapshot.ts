@@ -25,4 +25,8 @@ console.log(
     `failed: ${result.failed.length}, ${Math.round((Date.now() - started) / 1000)} s`,
 );
 for (const failure of result.failed) console.log(`  ${failure}`);
+if (result.missingImages.length > 0) {
+  console.log(`images the wiki does not have: ${result.missingImages.length}`);
+  for (const name of result.missingImages.sort()) console.log(`  ${name}`);
+}
 process.exitCode = result.failed.length > 0 ? 1 : 0;

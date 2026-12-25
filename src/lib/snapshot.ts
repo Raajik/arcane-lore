@@ -1,8 +1,9 @@
 // The wiki snapshot: the pages of the slice, read from the wiki API into one
 // SQLite file plus an images folder (spec wiki-app.md, "The snapshot").
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import type { WikiApi } from './wiki-api.js';
@@ -67,6 +68,8 @@ export interface SnapshotResult {
   images: number;
   /** Pages or images that failed after the API's retries. */
   failed: string[];
+  /** Images a page names that the wiki does not have. */
+  missingImages: string[];
 }
 
 interface InfoReply {
@@ -137,9 +140,15 @@ function inTransaction(db: DatabaseSync, write: () => void): void {
   }
 }
 
-/** The file name an image is saved under: the wiki's name, safe for every file system. */
+/** The file name an image is saved under: the wiki's name, safe for every file system, and never another image's. */
 export function imageFileName(name: string): string {
-  return name.replace(/[\\/:*?"<>|]/g, '_');
+  const safe = name.replace(/[\\/:*?"<>|]/g, '_');
+  // `A?B.png` and `A_B.png` are two images, so a changed name carries a hash of the wiki's own. So does a name that
+  // looks like one of ours: a hashed name, or the `_clear` copy tools/build-app-data.ts writes.
+  if (safe === name && !/(-[0-9a-f]{8}|_clear)(\.[^.]*)?$/i.test(name)) return name;
+  const hash = createHash('sha256').update(name).digest('hex').slice(0, 8);
+  const { name: base, ext } = parse(safe);
+  return `${base}-${hash}${ext}`;
 }
 
 function chunks<T>(items: T[], size: number): T[][] {
@@ -156,7 +165,7 @@ export async function runSnapshot(
   options: SnapshotOptions,
 ): Promise<SnapshotResult> {
   const log = options.log ?? (() => {});
-  const result: SnapshotResult = { pages: 0, fetched: 0, images: 0, failed: [] };
+  const result: SnapshotResult = { pages: 0, fetched: 0, images: 0, failed: [], missingImages: [] };
   const now = new Date().toISOString();
 
   const storedRev = db.prepare('select revid, links, infoboxes, images from pages where title = ?');
@@ -322,19 +331,34 @@ export async function runSnapshot(
     // The reply names a file as MediaWiki spells it ("File:A b.png"); the pages name it "A_b.png".
     const spelled = new Map((reply.query?.normalized ?? []).map((fix) => [fix.from, fix.to]));
     const byTitle = new Map(batch.map((name) => [spelled.get(`File:${name}`) ?? `File:${name}`, name]));
+    const answered = new Set((reply.query?.pages ?? []).map((page) => page.title));
+    for (const [title, name] of byTitle) {
+      if (!answered.has(title)) result.failed.push(`image ${name}: the wiki's reply left it out`);
+    }
 
     await Promise.all(
       (reply.query?.pages ?? []).map(async (page) => {
         const name = byTitle.get(page.title);
         const info = page.imageinfo?.[0];
-        if (!name || page.missing || !info?.url) return;
+        if (!name) return;
+        if (!info) {
+          result.missingImages.push(name);
+          return;
+        }
+        if (!info.url) {
+          result.failed.push(`image ${name}: the wiki gave no address for it`);
+          return;
+        }
         const stored = storedImage.get(name) as { sha1: string; file: string } | undefined;
         if (stored && stored.sha1 === info.sha1 && existsSync(join(options.imagesDir, stored.file))) return;
         try {
           const bytes = await api.download(info.url);
           mkdirSync(options.imagesDir, { recursive: true });
           const file = imageFileName(name);
-          writeFileSync(join(options.imagesDir, file), bytes);
+          // Written beside it, then renamed, so a write that stops halfway leaves the old image whole.
+          const path = join(options.imagesDir, file);
+          writeFileSync(`${path}.part`, bytes);
+          renameSync(`${path}.part`, path);
           putImage.run(name, file, info.sha1, now);
           result.images++;
         } catch (error) {
