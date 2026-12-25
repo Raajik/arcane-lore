@@ -35,7 +35,10 @@ e6cfed8 that wrote it into `ac-bestiary.md`.
 - `tools/wiki-snapshot` reads the wiki through its API and writes one SQLite file plus an images folder:
   - for each page: title, redirects, categories, the rendered HTML of the body (MediaWiki renders templates; the app
     does not reimplement wikitext), the raw wikitext, and the parameters of each known infobox template as JSON;
-  - the images the snapshot's pages use;
+  - the images the snapshot's pages use. Two images never share a file: a name with a character some file system
+    refuses, or one that looks like a name the tools make, gets a short hash of the wiki's name. An image a page names but the wiki
+    does not have is listed at the end of the run; it is not a failure, since the next run can't fix it. An image the
+    wiki's reply leaves out is a failure. A failed download or write keeps the old image;
   - a full-text index (SQLite FTS5) over titles and text.
 - First slice: the pages of the two slices and the pages they link to one step away (spells, quests, NPCs). The
   whole wiki is a later run of the same tool (about 30,000 articles; at 1.5 s each, run it overnight with at most

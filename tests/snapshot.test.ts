@@ -1,9 +1,9 @@
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { openSnapshot, runSnapshot } from '../src/lib/snapshot.js';
+import { imageFileName, openSnapshot, runSnapshot } from '../src/lib/snapshot.js';
 import { limiter } from '../src/lib/wiki-api.js';
 import { FakeWikiApi } from './fake-wiki-api.js';
 
@@ -116,6 +116,59 @@ describe('runSnapshot, against changes on the wiki', () => {
     const result = await runSnapshot(api, db, SEED, options);
     expect(result.images).toBe(1);
     expect(readdirSync(options.imagesDir)).toContain('Bow_of_the_Quiddity_Icon.png');
+  });
+
+  it('names an image the wiki does not have, without failing the run', async () => {
+    const { db, options } = setup();
+    const api = new FakeWikiApi();
+    const reply = api.reply(IMAGE_QUERY) as { query: { pages: { title: string; missing?: boolean; imageinfo?: unknown }[] } };
+    reply.query.pages = reply.query.pages.map((p) =>
+      p.title === 'File:Bow of the Quiddity Icon.png' ? { title: p.title, missing: true } : p,
+    );
+    api.override(IMAGE_QUERY, reply);
+
+    const result = await runSnapshot(api, db, SEED, options);
+    expect(result).toMatchObject({ images: 1, failed: [], missingImages: ['Bow_of_the_Quiddity_Icon.png'] });
+  });
+
+  it('fails an image the reply leaves out or gives no address for', async () => {
+    const { db, options } = setup();
+    const api = new FakeWikiApi();
+    const reply = api.reply(IMAGE_QUERY) as { query: { pages: { title: string; imageinfo?: unknown }[] } };
+    reply.query.pages = reply.query.pages
+      .filter((p) => p.title !== 'File:Bow of the Quiddity Icon.png')
+      .map((p) => ({ ...p, imageinfo: [{ sha1: 'x' }] }));
+    api.override(IMAGE_QUERY, reply);
+
+    const result = await runSnapshot(api, db, SEED, options);
+    expect(result.missingImages).toEqual([]);
+    expect(result.failed).toHaveLength(2);
+  });
+
+  it('keeps the old image when writing the new one fails', async () => {
+    const { db, options } = setup();
+    await runSnapshot(new FakeWikiApi(), db, SEED, options);
+    const file = join(options.imagesDir, 'Bow_of_the_Quiddity_Icon.png');
+    const old = readFileSync(file);
+    mkdirSync(`${file}.part`); // the write fails
+
+    const api = new FakeWikiApi();
+    const reply = api.reply(IMAGE_QUERY) as { query: { pages: { title: string; imageinfo: { sha1: string }[] }[] } };
+    reply.query.pages.find((p) => p.title === 'File:Bow of the Quiddity Icon.png')!.imageinfo[0].sha1 = 'changed';
+    api.override(IMAGE_QUERY, reply);
+    const result = await runSnapshot(api, db, SEED, options);
+    expect(result.failed).toHaveLength(1);
+    expect(readFileSync(file)).toEqual(old);
+  });
+
+  it('gives two images with nearly the same name their own files', () => {
+    expect(imageFileName('A_B.png')).toBe('A_B.png');
+    const names = ['A_B.png', 'A?B.png', 'A:B.png'].map(imageFileName);
+    // A wiki name that equals a name the tools make: a hashed one, or build-app-data's cleared copy.
+    expect(imageFileName(names[1])).not.toBe(names[1]);
+    expect(imageFileName('A_Icon_clear.png')).not.toBe('A_Icon_clear.png');
+    expect(new Set(names).size).toBe(3);
+    for (const name of names) expect(name).toMatch(/^A_B(-[0-9a-f]{8})?\.png$/);
   });
 
   it('drops a page the wiki says is gone, and its search row', async () => {
